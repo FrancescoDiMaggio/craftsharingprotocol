@@ -68,6 +68,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager
@@ -322,8 +323,19 @@ def _fail_host_detection() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _read_raw_token() -> str:
-    """Read the raw credential token from the platform credential store."""
+# An OAuth token this close to expiry is treated as expired: the child keeps
+# using the injected token for the whole job, so one that is about to lapse
+# would fail with 401 partway through.
+_OAUTH_EXPIRY_MARGIN_MS = 60_000
+
+
+def _read_raw_token() -> tuple[str, int | None]:
+    """Read the raw credential token from the platform credential store.
+
+    Returns (token, expires_at_ms). expires_at_ms is the OAuth token's
+    ``expiresAt`` (milliseconds since the epoch), or None when the store
+    records no expiry (API keys, or OAuth entries without the field).
+    """
     if platform.system() == "Darwin":
         proc = subprocess.run(  # noqa: S603,S607
             ["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
@@ -345,21 +357,30 @@ def _read_raw_token() -> str:
             raise RuntimeError(f"credentials not found: {creds_path}") from exc
 
     # Try OAuth token first, fall back to API key credentials.
-    if token := (data.get("claudeAiOauth") or {}).get("accessToken", ""):
-        return token
+    oauth = data.get("claudeAiOauth") or {}
+    if token := oauth.get("accessToken", ""):
+        expires_at = oauth.get("expiresAt")
+        return token, expires_at if isinstance(expires_at, int) and not isinstance(expires_at, bool) else None
     if token := (data.get("claudeAiApiKey") or {}).get("apiKey", ""):
-        return token
+        return token, None
     raise RuntimeError("no usable credentials found in credential store")
 
 
-def _read_auth_from_store() -> tuple[str, str]:
+def _read_auth_from_store() -> tuple[str, str] | None:
     """Return (env_var_name, token) from the platform credential store.
 
     Re-read on each job so long-running batches pick up refreshed tokens.
     OAuth tokens (sk-ant-oat01-) go via ANTHROPIC_AUTH_TOKEN (Bearer).
     API keys (sk-ant-api03-) go via ANTHROPIC_API_KEY (X-Api-Key).
+
+    Returns None when the stored OAuth token has expired (or expires within
+    _OAUTH_EXPIRY_MARGIN_MS). Injecting it would pin the child to a dead
+    token and fail with 401; left alone, the child reads its own login from
+    the same store and refreshes it.
     """
-    token = _read_raw_token()
+    token, expires_at_ms = _read_raw_token()
+    if expires_at_ms is not None and expires_at_ms <= time.time() * 1000 + _OAUTH_EXPIRY_MARGIN_MS:
+        return None
     if token.startswith("sk-ant-oat"):
         return "ANTHROPIC_AUTH_TOKEN", token
     return "ANTHROPIC_API_KEY", token
@@ -458,14 +479,17 @@ def _run_one_claude(
     # Inject auth only when the caller hasn't already configured it.
     # Respects existing ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN (e.g. Bedrock,
     # Vertex, Console API key users, or enterprise gateway setups).
-    if "ANTHROPIC_AUTH_TOKEN" in os.environ or "ANTHROPIC_API_KEY" in os.environ:
-        subprocess_env = dict(os.environ)
-    else:
+    # An expired stored OAuth token is not injected: the child then uses its
+    # own login, which refreshes the token itself.
+    subprocess_env = dict(os.environ)
+    if "ANTHROPIC_AUTH_TOKEN" not in os.environ and "ANTHROPIC_API_KEY" not in os.environ:
         try:
-            auth_var, auth_token = _read_auth_from_store()
+            auth = _read_auth_from_store()
         except Exception as exc:  # noqa: BLE001
             return {"exit": 1, "error": f"auth: {exc}", "add_dirs": add_dirs}
-        subprocess_env = {**os.environ, auth_var: auth_token}
+        if auth is not None:
+            auth_var, auth_token = auth
+            subprocess_env[auth_var] = auth_token
 
     sysprompt = tempfile.NamedTemporaryFile(mode="w", suffix=".md", delete=False, prefix="agent-sysprompt-")
     try:

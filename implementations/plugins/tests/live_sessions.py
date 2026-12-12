@@ -176,10 +176,13 @@ def _isolated_claude_env(base: Path) -> dict[str, str]:
     env = {"CLAUDE_CONFIG_DIR": str(directory)}
     if not (os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")):
         try:
-            key, value = _read_auth_from_store()
+            auth = _read_auth_from_store()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            pass
-        else:
+            auth = None
+        # None means the stored OAuth token has expired; this config dir has no
+        # login of its own to refresh it, so run `claude` once to renew it.
+        if auth is not None:
+            key, value = auth
             env[key] = value
     return env
 
