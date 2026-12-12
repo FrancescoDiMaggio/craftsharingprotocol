@@ -1,4 +1,5 @@
-"""Unit tests for the isolated agent runner's Claude job: auth injection.
+"""Unit tests for the isolated agent runner's Claude job: auth injection and
+failure reporting.
 
 Same deliberate exception to this directory's "exercise as subprocesses"
 convention as test_isolated_agent_host_detection.py: what matters here is
@@ -133,3 +134,70 @@ def test_an_unreadable_store_fails_the_job_before_launching(monkeypatch: pytest.
 
     assert result["exit"] == 1
     assert result["error"].startswith("auth: credentials not found")
+
+
+# ---------------------------------------------------------------------------
+# Failure reporting
+# ---------------------------------------------------------------------------
+
+_WARNING = "⚠ claude.ai connectors are disabled because --setting-sources is empty"
+_AUTH_FAILURE = "Failed to authenticate. API Error: 401 OAuth token has expired"
+
+
+@pytest.fixture
+def _caller_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the credential store: these tests are about the child's exit."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "caller-configured")
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_failed_run_reports_the_result_event_of_the_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    envelope = [
+        {"type": "system", "subtype": "init"},
+        {"type": "result", "subtype": "success", "is_error": True, "result": _AUTH_FAILURE, "api_error_status": 401},
+    ]
+    _fake_claude(monkeypatch, returncode=1, stdout=json.dumps(envelope), stderr=f"{_WARNING}\n")
+
+    result = _run()
+
+    assert result["exit"] == 1
+    assert result["error"] == f"claude exited 1: {_AUTH_FAILURE} (api_error_status=401)"
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_failed_run_reports_a_single_object_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    envelope = {"type": "result", "subtype": "success", "is_error": True, "result": _AUTH_FAILURE}
+    _fake_claude(monkeypatch, returncode=1, stdout=json.dumps(envelope), stderr=f"{_WARNING}\n")
+
+    assert _run()["error"] == f"claude exited 1: {_AUTH_FAILURE}"
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_failed_run_without_an_envelope_skips_warnings_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch, returncode=2, stdout="", stderr=f"{_WARNING}\n\nerror: unknown option '--tools'\n")
+
+    result = _run()
+
+    assert result["exit"] == 2
+    assert result["error"] == "error: unknown option '--tools'"
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_failed_run_with_only_warnings_reports_the_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch, returncode=3, stdout="", stderr=f"{_WARNING}\n")
+
+    assert _run()["error"] == "claude exited 3"
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_successful_run_returns_the_parsed_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch)
+
+    assert _run() == {"exit": 0, "result": {"ok": True}, "add_dirs": []}
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_successful_run_without_a_result_event_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch, stdout=json.dumps([{"type": "system"}]))
+
+    assert _run()["error"] == "no result event in claude JSON output"

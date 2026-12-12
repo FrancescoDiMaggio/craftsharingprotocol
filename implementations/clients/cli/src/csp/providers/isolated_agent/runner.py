@@ -462,6 +462,45 @@ def run_one(
     return {"exit": 1, "error": f"Unsupported agent host {host!r}", "add_dirs": add_dirs}
 
 
+def _result_event(data: object) -> dict | None:
+    """Reduce parsed `claude --print --output-format json` output to its result event.
+
+    The CLI prints a JSON array of stream events (system/assistant/...)
+    terminated by a single {"type": "result", ...} object (subtype, is_error,
+    result, api_error_status); older CLIs printed that result object directly.
+    Accept both. Returns None when there is no result event.
+    """
+    if isinstance(data, list):
+        return next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
+    return data if isinstance(data, dict) else None
+
+
+def _claude_failure(proc: subprocess.CompletedProcess[str]) -> str:
+    """Describe a non-zero `claude` exit.
+
+    The CLI still prints its result envelope on stdout when an API call fails,
+    and that envelope carries the real cause (e.g. a 401). stderr usually
+    opens with unrelated "⚠" warnings, so it is only the fallback, and those
+    warning lines are skipped.
+    """
+    try:
+        event = _result_event(json.loads(proc.stdout or ""))
+    except json.JSONDecodeError:
+        event = None
+    if event is not None:
+        detail = str(event.get("result") or "").strip() or f"subtype={event.get('subtype')!r}"
+        status = event.get("api_error_status")
+        suffix = f" (api_error_status={status})" if status is not None else ""
+        return f"claude exited {proc.returncode}: {detail}{suffix}"
+
+    stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines()]
+    stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines()]
+    for line in (*stderr_lines, *stdout_lines):
+        if line and not line.startswith("⚠"):
+            return line
+    return f"claude exited {proc.returncode}"
+
+
 def _run_one_claude(
     job: dict,
     model: str,
@@ -537,28 +576,18 @@ def _run_one_claude(
         os.unlink(sysprompt.name)
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        return {
-            "exit": proc.returncode,
-            "error": err[0] if err else f"claude exited {proc.returncode}",
-            "add_dirs": add_dirs,
-        }
+        return {"exit": proc.returncode, "error": _claude_failure(proc), "add_dirs": add_dirs}
 
-    # Parse the result envelope (subtype/is_error/result fields). `claude --print
-    # --output-format json` returns a JSON array of stream events (system/assistant/
-    # ...) terminated by a single {"type": "result", ...} object; older CLIs returned
-    # that result object directly. Accept both by reducing to the result object.
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
         return {"exit": 1, "error": f"failed to parse claude output: {exc}", "add_dirs": add_dirs}
 
-    if isinstance(data, list):
-        data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
-        if data is None:
-            return {"exit": 1, "error": "no result event in claude JSON output", "add_dirs": add_dirs}
-    elif not isinstance(data, dict):
+    if not isinstance(data, (list, dict)):
         return {"exit": 1, "error": f"unexpected claude output type: {type(data).__name__}", "add_dirs": add_dirs}
+    data = _result_event(data)
+    if data is None:
+        return {"exit": 1, "error": "no result event in claude JSON output", "add_dirs": add_dirs}
 
     if data.get("is_error") or data.get("subtype") not in (None, "success"):
         return {
