@@ -472,7 +472,28 @@ def _result_event(data: object) -> dict | None:
     """
     if isinstance(data, list):
         return next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
-    return data if isinstance(data, dict) else None
+    # A bare object counts as the result event only when it carries one:
+    # an empty {} (or any object without a result) is no explanation at all,
+    # and callers fall back to stderr for the real cause.
+    if isinstance(data, dict) and (data.get("type") == "result" or "result" in data):
+        return data
+    return None
+
+
+def _event_error_detail(event: dict) -> str:
+    """The human-readable failure detail of a result event, or "" if it has none.
+
+    The ``errors`` list wins: it is where the CLI puts the messages for a
+    failed result (e.g. a request timeout), including on exit 0 with
+    ``is_error`` set. The ``result`` text is the fallback (it carries the
+    API error on a failed call).
+    """
+    errors = event.get("errors")
+    if isinstance(errors, list):
+        messages = [str(e).strip() for e in errors if str(e).strip()]
+        if messages:
+            return "; ".join(messages)
+    return str(event.get("result") or "").strip()
 
 
 def _claude_failure(proc: subprocess.CompletedProcess[str]) -> str:
@@ -488,10 +509,13 @@ def _claude_failure(proc: subprocess.CompletedProcess[str]) -> str:
     except json.JSONDecodeError:
         event = None
     if event is not None:
-        detail = str(event.get("result") or "").strip() or f"subtype={event.get('subtype')!r}"
-        status = event.get("api_error_status")
-        suffix = f" (api_error_status={status})" if status is not None else ""
-        return f"claude exited {proc.returncode}: {detail}{suffix}"
+        detail = _event_error_detail(event)
+        if detail:
+            status = event.get("api_error_status")
+            suffix = f" (api_error_status={status})" if status is not None else ""
+            return f"claude exited {proc.returncode}: {detail}{suffix}"
+        # A result event with no errors and no result text explains nothing:
+        # fall through to stderr, where the CLI wrote the actual error.
 
     stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines()]
     stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines()]
@@ -590,11 +614,15 @@ def _run_one_claude(
         return {"exit": 1, "error": "no result event in claude JSON output", "add_dirs": add_dirs}
 
     if data.get("is_error") or data.get("subtype") not in (None, "success"):
-        return {
-            "exit": 1,
-            "error": f"agent error: subtype={data.get('subtype')!r} is_error={data.get('is_error')!r}",
-            "add_dirs": add_dirs,
-        }
+        # Exit 0 is not success when the result itself is marked failed:
+        # surface its errors (or result text), not just the flags.
+        detail = _event_error_detail(data)
+        error = (
+            f"agent error: {detail}"
+            if detail
+            else f"agent error: subtype={data.get('subtype')!r} is_error={data.get('is_error')!r}"
+        )
+        return {"exit": 1, "error": error, "add_dirs": add_dirs}
 
     result_text = data.get("result", "")
     candidate, _found = _extract_json(result_text)

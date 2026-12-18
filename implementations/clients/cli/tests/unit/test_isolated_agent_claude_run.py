@@ -201,3 +201,36 @@ def test_a_successful_run_without_a_result_event_fails(monkeypatch: pytest.Monke
     _fake_claude(monkeypatch, stdout=json.dumps([{"type": "system"}]))
 
     assert _run()["error"] == "no result event in claude JSON output"
+
+
+# ---------------------------------------------------------------------------
+# Chris Tyler's review scenarios (PR #31, 2026-12-17)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_exit_1_with_empty_json_reports_the_stderr_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch, returncode=1, stdout="{}", stderr="Error: could not load configuration\n")
+
+    result = _run()
+
+    assert result["exit"] == 1
+    assert "could not load configuration" in result["error"]
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_a_single_json_result_returns_its_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_claude(monkeypatch, stdout=json.dumps({"result": "Hello"}))
+
+    assert _run() == {"exit": 0, "result": "Hello", "add_dirs": []}
+
+
+@pytest.mark.usefixtures("_caller_auth")
+def test_exit_0_with_is_error_and_errors_reports_the_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    envelope = {"type": "result", "is_error": True, "errors": ["Request timed out"]}
+    _fake_claude(monkeypatch, stdout=json.dumps(envelope))
+
+    result = _run()
+
+    assert result["exit"] == 1
+    assert "Request timed out" in result["error"]
